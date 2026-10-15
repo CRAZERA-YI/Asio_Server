@@ -1,6 +1,7 @@
 #ifndef __CSESSION_H
 #define __CSESSION_H
 #include <boost/asio.hpp>
+#include <boost/asio/detail/impl/socket_ops.ipp>
 #include <cstring>
 #include <iostream>
 #include <mutex>
@@ -17,10 +18,12 @@ class MsgNode {
     friend class CSession;
 
   public:
-    MsgNode(char *msg, int max_len)
+    MsgNode(const char *msg, int max_len)
         : _cur_len(0), _max_len(max_len + HEAD_LENGTH) {
-        _data = new char[_max_len + 1];
-        memcpy(_data, &max_len, HEAD_LENGTH);
+        _data = new char[_max_len + 1]();
+        int max_len_host =
+            boost::asio::detail::socket_ops::host_to_network_short(max_len);
+        memcpy(_data, &max_len_host, HEAD_LENGTH);
         memcpy(_data + HEAD_LENGTH, msg, max_len);
         _data[_max_len] = '\0';
     }
@@ -53,6 +56,7 @@ class CSession : public std::enable_shared_from_this<CSession> {
     std::string &GetUuid();
     void Start();
     void Send(char *msg, int max_length);
+    void Send(std::string str);
     void Close() {
         _socket.close();
         _b_close = true;

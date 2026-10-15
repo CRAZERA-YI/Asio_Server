@@ -2,6 +2,8 @@
 #include "../include/CServer.h"
 #include <boost/asio.hpp>
 #include <boost/asio/buffer.hpp>
+#include <boost/asio/detail/impl/socket_ops.ipp>
+#include <boost/asio/impl/write.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/date_time/gregorian/greg_day.hpp>
 #include <boost/lexical_cast.hpp>
@@ -15,7 +17,11 @@
 #include <functional>
 #include <iostream>
 #include <iterator>
+#include <jsoncpp/json/json.h>
+#include <jsoncpp/json/reader.h>
+#include <jsoncpp/json/value.h>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <sys/socket.h>
 
@@ -54,10 +60,26 @@ void CSession::Send(char *msg, int max_length) {
         return;
     }
 
-    boost::asio::async_write(_socket, boost::asio::buffer(msg, max_length),
-                             std::bind(&CSession::HandleWrite, this,
-                                       std::placeholders::_1,
-                                       shared_from_this()));
+    auto &msgnode = _send_que.front();
+    boost::asio::async_write(
+        _socket, boost::asio::buffer(msgnode->_data, msgnode->_max_len),
+        std::bind(&CSession::HandleWrite, this, std::placeholders::_1,
+                  shared_from_this()));
+}
+
+void CSession::Send(std::string str) {
+    bool pending = false;
+    std::lock_guard<std::mutex> lock(_send_lock);
+    if (_send_que.size() > 0) {
+        pending = true;
+    }
+    _send_que.push(make_shared<MsgNode>(str.c_str(), str.size()));
+
+    auto &msgnode = _send_que.front();
+    boost::asio::async_write(
+        _socket, boost::asio::buffer(msgnode->_data, msgnode->_max_len),
+        bind(&CSession::HandleWrite, this, std::placeholders::_1,
+             shared_from_this()));
 }
 
 void CSession::HandleWrite(const boost::system::error_code &error,
@@ -117,6 +139,7 @@ void CSession::HandleRead(const boost::system::error_code &error,
                         std::bind(&CSession::HandleRead, this,
                                   std::placeholders::_1, std::placeholders::_2,
                                   shared_from_this()));
+                    return;
                 }
 
                 int head_remain = HEAD_LENGTH - _recv_head_node->_cur_len;
@@ -126,6 +149,9 @@ void CSession::HandleRead(const boost::system::error_code &error,
                 bytes_transferred -= head_remain;
                 short data_len = 0;
                 memcpy(&data_len, _recv_head_node->_data, HEAD_LENGTH);
+                data_len =
+                    boost::asio::detail::socket_ops::network_to_host_short(
+                        data_len);
 
                 if (data_len > MAX_LENGTH) {
                     std::cout << "接受的数据过长,不予接受,断开服务"
@@ -154,9 +180,22 @@ void CSession::HandleRead(const boost::system::error_code &error,
                 _recv_msg_node->_cur_len += data_len;
                 bytes_transferred -= data_len;
                 _recv_msg_node->_data[_recv_msg_node->_max_len] = '\0';
-                std::cout << "接受到的数据内容为 : " << _recv_msg_node->_data
+                //_recv_msg_node
+                Json::Reader reader;
+                Json::Value root;
+                reader.parse(std::string(_recv_msg_node->_data,
+                                         _recv_msg_node->_max_len),
+                             root);
+                std::cout << "接受到的数据内容为" << std::endl
+                          << "数据 ID : " << root["id"].asInt() << std::endl
+                          << "数据内容 : " << root["data"].asString()
+                          << std::endl
+                          << "原始json格式 : " << root.toStyledString()
                           << std::endl;
-                Send(_recv_msg_node->_data, _recv_msg_node->_max_len);
+                root["data"] =
+                    "服务器已接收到数据 , 数据是" + root["data"].asString();
+                std::string return_str = root.toStyledString();
+                Send(return_str);
                 // memset(_data,0,MAX_LENGTH);
                 //_recv_msg_node->Clear();
                 _b_head_parse = false;
@@ -195,8 +234,19 @@ void CSession::HandleRead(const boost::system::error_code &error,
             bytes_transferred -= msg_remain;
             _recv_msg_node->_cur_len += msg_remain;
             _recv_msg_node->_data[_recv_msg_node->_max_len] = '\0';
-            std::cout << "接受到的数据内容为 : " << _recv_msg_node->_data
-                      << std::endl;
+            Json::Reader reader;
+            Json::Value root;
+            reader.parse(
+                std::string(_recv_msg_node->_data, _recv_msg_node->_max_len),
+                root);
+            std::cout << "接收到的数据为 " << std::endl
+                      << "数据 ID :" << root["id"].asInt() << endl
+                      << "数据内容 :" << root["data"].asString() << endl
+                      << "原始json格式 :" << root.toStyledString() << endl;
+            root["data"] = "server has received msg, msg data is " +
+                           root["data"].asString();
+            std::string return_str = root.toStyledString();
+            Send(return_str);
             Send(_recv_msg_node->_data, _recv_msg_node->_max_len);
             _b_head_parse = false;
             _recv_head_node->Clear();
