@@ -1,6 +1,7 @@
 # ===== 编译输出 =====
 build/
 bin
+/Server
 
 
 # ===== CMake 生成 =====

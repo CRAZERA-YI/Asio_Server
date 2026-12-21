@@ -1,85 +1,66 @@
-#ifndef __CSESSION_H
-#define __CSESSION_H
+#ifndef SERVER_CSESSION_H
+#define SERVER_CSESSION_H
+#include "MsgNode.h"
+#include "const.h"
 #include <boost/asio.hpp>
-#include <boost/asio/detail/impl/socket_ops.ipp>
-#include <cstring>
-#include <iostream>
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/ip/tcp.hpp>
+#include <boost/system/error_code.hpp>
+#include <cstddef>
+#include <memory>
 #include <mutex>
 #include <queue>
+#include <string>
 
 using namespace std;
-using namespace boost::asio::ip;
-const int MAX_LENGTH = 1024;
-const int HEAD_LENGTH = 2;
+using boost::asio::ip::tcp;
 
+class LogicSystem;
 class CServer;
 
-class MsgNode {
-    friend class CSession;
-
-  public:
-    MsgNode(const char *msg, int max_len)
-        : _cur_len(0), _max_len(max_len + HEAD_LENGTH) {
-        _data = new char[_max_len + 1]();
-        int max_len_host =
-            boost::asio::detail::socket_ops::host_to_network_short(max_len);
-        memcpy(_data, &max_len_host, HEAD_LENGTH);
-        memcpy(_data + HEAD_LENGTH, msg, max_len);
-        _data[_max_len] = '\0';
-    }
-
-    MsgNode(int max_len) : _max_len(max_len), _cur_len(0) {
-        _data = new char[_max_len + 1]();
-    }
-
-    ~MsgNode() {
-        delete[] _data;
-    }
-
-    void Clear() {
-        memset(_data, 0, _max_len);
-        _cur_len = 0;
-    }
-
-  private:
-    int _cur_len;
-    int _max_len;
-    char *_data;
-};
 class CSession : public std::enable_shared_from_this<CSession> {
   public:
+    // io_context需要用来初始化socket
     CSession(boost::asio::io_context &io_context, CServer *server);
-    ~CSession() {
-        std::cout << "会话已被销毁 " << endl;
-    }
+    ~CSession();
     tcp::socket &GetSocket();
     std::string &GetUuid();
+    // 开始通信
     void Start();
-    void Send(char *msg, int max_length);
-    void Send(std::string str);
-    void Close() {
-        _socket.close();
-        _b_close = true;
-    }
+    // 两个send函数的重载
+    void Send(char *msg, short max_length, short msgid);
+    void Send(std::string &msg, short msgid);
+    // 关闭通信
+    void Close();
+    // 获取当前的类的this指针
+    std::shared_ptr<CSession> SharedSelf();
 
   private:
+    // 读和写的回调函数,至于为什么写函数没有用bytes_transferred,这是因为write内部用的async_send函数一次就可以传输完
     void HandleRead(const boost::system::error_code &error,
-                    size_t bytes_transferred,
-                    shared_ptr<CSession> _self_shared);
+                    size_t bytes_transferred, shared_ptr<CSession> shared_self);
     void HandleWrite(const boost::system::error_code &error,
-                     shared_ptr<CSession> _self_shared);
-    tcp::socket _socket;
+                     std::shared_ptr<CSession> shared_self);
     std::string _uuid;
+    tcp::socket _socket;
     char _data[MAX_LENGTH];
     CServer *_server;
     bool _b_close;
-    std::queue<shared_ptr<MsgNode>> _send_que;
+    std::queue<shared_ptr<SendNode>> _send_que;
     std::mutex _send_lock;
-    // 收到的消息结构
-    std::shared_ptr<MsgNode> _recv_msg_node;
+    std::shared_ptr<RecvNode> _recv_msg_node;
     bool _b_head_parse;
-    // 收到的头部结构
     std::shared_ptr<MsgNode> _recv_head_node;
 };
 
+class LogicNode {
+    friend class LogicSystem;
+
+  public:
+    LogicNode(shared_ptr<CSession>, shared_ptr<RecvNode>);
+
+  private:
+    shared_ptr<RecvNode> _recvnode;
+    shared_ptr<CSession> _session;
+};
 #endif

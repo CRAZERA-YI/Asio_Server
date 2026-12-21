@@ -1,115 +1,56 @@
 # Asio_Server
-记录基于Asio库的C++网络编程学习
-基于 Boost.Asio 的异步 TCP 服务器
+
+基于 **C++11 + Boost.Asio + JsonCpp** 的异步 TCP 通信服务端（网络层与逻辑层解耦），用于学习和实践 C++ 高并发网络编程。
 
 ## 功能特性
 
-- **异步 IO**：基于 `boost::asio::io_context` 的事件循环，单线程即可处理大量并发连接
-- **粘包处理**：应用层自定义 `[长度][内容]` 协议，正确切分 TCP 字节流
-- **发送队列**：每个连接维护独立发送队列，保证消息顺序，避免多线程乱序
-- **连接生命周期管理**：使用 `shared_ptr` + `enable_shared_from_this` 延长 Session 生命周期，避免二次析构
-- **会话管理**：`CServer` 用 `map` 管理所有连接，支持按 uuid 清理
+- **异步 TCP 服务端**：基于 `boost::asio::io_context` 事件循环处理连接接收与异步读写，默认监听端口 `10086`。
+- **网络层与逻辑层解耦**：`CSession` 接收完整数据包后封装为 `LogicNode`，投递至线程安全单例 `LogicSystem`（CRTP + `std::call_once`）的消息队列，由独立逻辑线程通过 `std::mutex` + `std::condition_variable` 消费并按 `msg_id` 分发回调。
+- **自定义二进制 TLV 协议**：采用 `2 字节 msg_id + 2 字节 msg_len + 载荷`（4 字节包头），配合 `network_to_host_short` 进行网络字节序转换，分步状态机接收包头与包体，解决 TCP 粘包/半包并校验非法长度。
+- **并发发送队列与生命周期安全**：每个连接维护独立发送队列（`_send_que` + `_send_lock` + 队列上限 `MAX_SENDQUE = 1000`），保证异步写操作有序；通过 `std::shared_ptr` + `std::enable_shared_from_this` 延长异步回调中 `CSession` 生命周期，防止悬空指针与二次析构；`MsgNode` 使用虚析构并禁止拷贝防止重复释放。
+- **JsonCpp 结构化消息序列化**：使用 `JsonCpp` 解析与封装 JSON 消息体（自动兼容 Linux `<jsoncpp/json/json.h>` 与 vcpkg `<json/json.h>`）。
+- **优雅退出（Graceful Shutdown）**：`main.cpp` 使用 `boost::asio::signal_set` 捕获 `SIGINT` / `SIGTERM` 停止 `io_context` 循环；`LogicSystem` 析构时持锁置位停止标志、唤醒工作线程并排空队列后 `join`。
 
-## 环境要求
+## 目录结构
 
-- **C++11** 或更高
-- **CMake** 3.10+
-- **Boost** 1.70+（需要 `system`、`asio`、`uuid` 组件）
-- **Linux / macOS / Windows**
+```text
+Asio_Server/
+├── CMakeLists.txt
+├── main.cpp
+├── include/
+│   ├── CServer.h        # 监听与会话 map 管理
+│   ├── CSession.h       # 异步读写、状态机解包、并发发送队列
+│   ├── LogicSystem.h    # 独立逻辑线程、消息队列与回调路由
+│   ├── MsgNode.h        # 收发消息节点基类/派生类
+│   ├── Singleton.h      # 线程安全单例模板（CRTP + std::call_once）
+│   └── const.h          # 协议长度与消息 ID 常量
+└── src/
+    ├── CServer.cpp
+    ├── CSession.cpp
+    ├── LogicSystem.cpp
+    └── MsgNode.cpp
+```
 
-### 安装依赖
+## 环境依赖
 
-**Ubuntu / Debian：**
+- **C++11** 或更高版本
+- **CMake** 3.13+
+- **Boost**（`system`、`asio`、`uuid`）
+- **JsonCpp** + **pkg-config**
+
+### Ubuntu / Debian 安装依赖
 
 ```bash
 sudo apt update
-sudo apt install build-essential cmake libboost-all-dev
+sudo apt install build-essential cmake pkg-config libboost-all-dev libjsoncpp-dev
 ```
 
-**macOS（Homebrew）：**
+## 编译与运行
 
 ```bash
-brew install cmake boost
+cmake -S . -B build
+cmake --build build -j
+./Server
 ```
 
-**Windows：**
-- 安装 Visual Studio
-- 下载并编译 Boost，或使用 vcpkg：
-  ```bash
-  vcpkg install boost-asio boost-uuid boost-system
-  ```
-
-## 编译
-
-```bash
-# 1. 进入项目目录
-cd Asio_Server
-
-# 2. 创建 build 目录
-mkdir -p build && cd build
-
-# 3. 生成构建文件
-cmake ..
-
-# 4. 编译
-make -j$(nproc)
-```
-
-编译产物在 `bin/` 目录下。
-
-## 运行
-
-```bash
-# 启动服务器，监听 10086 端口
-./bin/Asio_Server
-```
-
-## 通信协议
-
-### 消息格式
-
-采用简化的 TLV 协议：
-
-```
-+----------------+------------------+
-|  长度 (2字节)   |    消息内容       |
-+----------------+------------------+
-```
-
-- **长度**：`short` 类型（2 字节），表示消息内容的字节数
-- **内容**：实际消息数据
-
-### 示例
-
-发送 `"Hello"`（5 字节）：
-
-```
-0x05 0x00  H  e  l  l  o
-└─长度─┘  └────内容────┘
-```
-
-### 粘包处理
-
-服务器通过以下机制正确处理 TCP 粘包：
-
-1. **先读头部**：收到 2 字节长度
-2. **再读消息体**：根据长度读取对应字节数
-3. **循环处理**：一次 `read` 可能包含多条消息，用 `while` 循环切分
-4. **状态保存**：如果一条消息没收完，用 `_recv_msg_node` 缓存，下次继续
-
-## 项目结构
-
-```
-Asio_Server/
-├── CMakeLists.txt          # CMake 构建脚本
-├── .gitignore              # Git 忽略规则
-├── main.cpp                # 程序入口
-├── include/
-│   ├── CServer.h           # 服务器类
-│   └── CSession.h          # 会话类 + MsgNode
-└── src/
-    ├── CServer.cpp         # 服务器实现
-    └── CSession.cpp        # 会话实现
-```
-
-
+编译生成的可执行文件位于项目根目录 `./Server`（默认监听 `0.0.0.0:10086`），按 `Ctrl+C` 可触发信号优雅退出。
