@@ -38,6 +38,7 @@ class LogicSystem : public Singleton<LogicSystem> {
   private:
     LogicSystem();
     void DealMsg();
+    void DispatchMsg(const std::shared_ptr<LogicNode> &msg_node);
     void RegisterCallBacks();
     void HelloWordCallBack(shared_ptr<CSession>, const short &msg_id,
                            const string &msg_data);

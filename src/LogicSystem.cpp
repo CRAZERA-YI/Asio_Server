@@ -36,50 +36,54 @@ void LogicSystem::PostMsgToQue(shared_ptr<LogicNode> msg) {
     }
 }
 
+void LogicSystem::DispatchMsg(const std::shared_ptr<LogicNode> &msg_node) {
+    const short msg_id = msg_node->_recvnode->_msg_id;
+    std::cout << "收到的消息ID为 : " << msg_id << std::endl;
+    // _fun_callbacks 在构造函数(启动 _worker_thread 之前)就注册完了,后面只读不改,
+    // 所以在锁外直接 find 也没啥线程安全问题
+    auto call_back_iter = _fun_callbacks.find(msg_id);
+    // 要是这个 msg_id 没注册过,说明数据不合法,直接丢掉
+    if (call_back_iter == _fun_callbacks.end()) {
+        return;
+    }
+    // 合法的话就传参调用对应的回调函数
+    call_back_iter->second(
+        msg_node->_session, msg_id,
+        std::string(msg_node->_recvnode->_data, msg_node->_recvnode->_cur_len));
+}
+
 void LogicSystem::DealMsg() {
-
     for (;;) {
-        std::unique_lock<std::mutex> unique_lk(_mutex);
-        // 如果没消息,那就挂着,等消息来
-        while (_msg_que.empty() && !_b_stop) {
-            _consume.wait(unique_lk);
-        }
-
-        if (_b_stop) {
-            // _b_stop为true了,那说明逻辑处理对象被析构了,所以
-            while (!_msg_que.empty()) {
-                auto msg_node = _msg_que.front();
-                std::cout << "接收到的消息ID为 : "
-                          << msg_node->_recvnode->_msg_id << std::endl;
-                // 取对应的std::pair的迭代器
-                auto call_back_iter =
-                    _fun_callbacks.find(msg_node->_recvnode->_msg_id);
-                // 要是这个迭代器,不属于已经注册的函数里面的,那么这个数据就是不合法的,这个数据直接丢弃
-                if (call_back_iter == _fun_callbacks.end()) {
-                    _msg_que.pop();
-                    continue;
-                }
-                // 要是合法,那就传入参数,生成一个函数对象
-                call_back_iter->second(
-                    msg_node->_session, msg_node->_recvnode->_msg_id,
-                    std::string(msg_node->_recvnode->_data,
-                                msg_node->_recvnode->_cur_len));
-                _msg_que.pop();
+        std::queue<std::shared_ptr<LogicNode>> local_que;
+        bool should_stop = false;
+        {
+            std::unique_lock<std::mutex> unique_lk(_mutex);
+            // 如果没消息,那就挂着,等消息来
+            while (_msg_que.empty() && !_b_stop) {
+                _consume.wait(unique_lk);
             }
-            break;
+            // 直接把 _msg_que 和局部队列 swap 一下,只换底层指针,几乎不耗时
+            // 出了这个大括号锁就自动解了,别把后面的回调和 Send 也套在锁里面
+            local_que.swap(_msg_que);
+            should_stop = _b_stop;
         }
 
-        auto msg_node = _msg_que.front();
-        cout << "收到的消息ID为 :  " << msg_node->_recvnode->_msg_id << endl;
-        auto call_back_iter = _fun_callbacks.find(msg_node->_recvnode->_msg_id);
-        if (call_back_iter == _fun_callbacks.end()) {
-            _msg_que.pop();
-            continue;
+        // 锁已经放了,在这里慢慢消费 local_que 里的消息
+        // 就算业务回调跑得慢,网络线程往队列里塞新消息也不会被卡住,
+        // 顺带也避免了 _mutex 和 CSession::_send_lock 嵌套加锁
+        while (!local_que.empty()) {
+            auto msg_node = std::move(local_que.front());
+            local_que.pop();
+            DispatchMsg(msg_node);
         }
-        call_back_iter->second(msg_node->_session, msg_node->_recvnode->_msg_id,
-                               std::string(msg_node->_recvnode->_data,
-                                           msg_node->_recvnode->_cur_len));
-        _msg_que.pop();
+
+        if (should_stop) {
+            // 退出前再看一眼,要是刚才处理那批的时候又进来新消息就继续处理完,空了再退
+            std::unique_lock<std::mutex> unique_lk(_mutex);
+            if (_msg_que.empty()) {
+                break;
+            }
+        }
     }
 }
 
