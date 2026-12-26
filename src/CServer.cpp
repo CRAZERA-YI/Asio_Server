@@ -16,10 +16,10 @@ CServer::CServer(boost::asio::io_context &io_context, short port)
 void CServer::HandleAccept(std::shared_ptr<CSession> new_session,
                            const boost::system::error_code &error) {
     if (!error) {
+        // 先记进 _sessions 再 Start,防止 Start 后立刻报错触发 ClearSession 导致关掉的连接反被插回 map
+        _sessions.insert(std::make_pair(new_session->GetUuid(), new_session));
         // 开始数据通讯
         new_session->Start();
-        // 记录new_session
-        _sessions.insert(std::make_pair(new_session->GetUuid(), new_session));
 
     } else {
         std::cout << "出了点问题 , 错误信息 : " << error.message() << std::endl;

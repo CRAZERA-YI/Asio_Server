@@ -15,7 +15,6 @@
 #include <exception>
 #include <iostream>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <utility>
 
@@ -28,7 +27,8 @@ LogicNode::LogicNode(shared_ptr<CSession> session, shared_ptr<RecvNode> recvnode
 }
 
 CSession::CSession(boost::asio::io_context &io_context, CServer *server)
-    : _socket(io_context), _server(server), _b_close(false),
+    : _socket(io_context), _strand(boost::asio::make_strand(io_context)),
+      _server(server), _b_close(false),
       _b_head_parse(
           false) { // boost库自带的uuid生成器,就是包含头文件有点麻烦,random_generator()返回的是一个生成器对象,然后再接一个括号是调用伪函数
     boost::uuids::uuid a_uuid = boost::uuids::random_generator()();
@@ -50,69 +50,100 @@ std::string &CSession::GetUuid() {
     return _uuid;
 }
 
-void CSession::Start() {
-    // 当会话连接后,作为服务器端,是要提供服务的,所以肯定首先需要接收对端发送来的信息,首先启动一个读监听
-    memset(_data, 0, MAX_LENGTH);
-    _socket.async_read_some(boost::asio::buffer(_data, MAX_LENGTH),
-                            std::bind(&CSession::HandleRead, this,
-                                      std::placeholders::_1,
-                                      std::placeholders::_2, SharedSelf()));
+bool CSession::IsClosed() const {
+    return _b_close.load(std::memory_order_acquire);
 }
 
-void CSession::Send(std::string &msg, short msgid) {
-    // 上个锁,避免发送队列被并发读写
-    std::lock_guard<std::mutex> lock(_send_lock);
+void CSession::Start() {
+    // 投递到 _strand 里启动首次读,这样就算以后换成多 io_context 线程池、从别的线程调 Start 也是安全的
+    auto self = SharedSelf();
+    boost::asio::post(_strand, [this, self]() { DoRead(); });
+}
+
+void CSession::DoRead() {
+    if (_b_close.load(std::memory_order_relaxed)) {
+        return;
+    }
+    // 当会话连接后,作为服务器端,是要提供服务的,所以肯定首先需要接收对端发送来的信息
+    memset(_data, 0, MAX_LENGTH);
+    // 回调绑到 _strand 上,保证 HandleRead 和 Send/Close 永远不会并发碰同一个 _socket
+    _socket.async_read_some(
+        boost::asio::buffer(_data, MAX_LENGTH),
+        boost::asio::bind_executor(
+            _strand, std::bind(&CSession::HandleRead, this,
+                               std::placeholders::_1, std::placeholders::_2,
+                               SharedSelf())));
+}
+
+void CSession::Send(const std::string &msg, short msgid) {
+    Send(msg.c_str(), static_cast<short>(msg.size()), msgid);
+}
+
+// 统一发送入口:先在调用线程把包封好,再 post 到 _strand 里排队发,
+// 避免逻辑线程直接对 _socket 调 async_write 跟 IO 线程的读写/关闭撞车
+void CSession::Send(const char *msg, short max_length, short msgid) {
+    if (_b_close.load(std::memory_order_acquire)) {
+        return;
+    }
+    auto msg_node = make_shared<SendNode>(msg, max_length, msgid);
+    auto self = SharedSelf();
+    boost::asio::post(_strand, [this, self, msg_node]() { DoSend(msg_node); });
+}
+
+void CSession::DoSend(std::shared_ptr<SendNode> msg_node) {
+    // 进到 _strand 再看一眼,万一在 post 排队期间连接刚被关了,直接丢掉别再往关掉的 socket 上写
+    if (_b_close.load(std::memory_order_relaxed)) {
+        return;
+    }
     if (_send_que.size() >= static_cast<size_t>(MAX_SENDQUE)) {
         std::cout << "队列ID : " << _uuid
                   << " 当前消息发送队列已满,队列上限为 : " << MAX_SENDQUE
                   << std::endl;
         return;
     }
-    // 入队,等待发送
-    _send_que.push(make_shared<SendNode>(
-        msg.c_str(), static_cast<short>(msg.size()), msgid));
+    // 入队,等待发送(整个 DoSend/DoWrite/HandleWrite 都在 _strand 里,所以不需要额外的 _send_lock)
+    _send_que.push(std::move(msg_node));
     // 如果队列里还有别的消息正在发,那它发完自然会接着发,直接返回
     if (_send_que.size() > 1) {
         return;
     }
-    // 如果没有,那就启动一个发送
+    DoWrite();
+}
+
+void CSession::DoWrite() {
+    if (_b_close.load(std::memory_order_relaxed) || _send_que.empty()) {
+        return;
+    }
     // 值得注意的是我们自定义的回调读函数和写函数,两者参数数量不同,本质是因为内部实现所用的函数种类有差别
     auto &msgnode = _send_que.front();
     boost::asio::async_write(
         _socket, boost::asio::buffer(msgnode->_data, msgnode->_total_len),
-        std::bind(&CSession::HandleWrite, this, std::placeholders::_1,
-                  SharedSelf()));
-}
-
-// 重载Send函数,本质原理没区别,就是传入的数据变成了C风格的字符串
-void CSession::Send(char *msg, short max_length, short msgid) {
-    std::lock_guard<std::mutex> lock(_send_lock);
-    if (_send_que.size() >= static_cast<size_t>(MAX_SENDQUE)) {
-        std::cout << "队列ID : " << _uuid
-                  << " 当前消息发送队列已满,队列上限为 : " << MAX_SENDQUE
-                  << std::endl;
-        return;
-    }
-
-    _send_que.push(make_shared<SendNode>(msg, max_length, msgid));
-    if (_send_que.size() > 1) {
-        return;
-    }
-    auto &msgnode = _send_que.front();
-    boost::asio::async_write(
-        _socket, boost::asio::buffer(msgnode->_data, msgnode->_total_len),
-        std::bind(&CSession::HandleWrite, this, std::placeholders::_1,
-                  SharedSelf()));
+        boost::asio::bind_executor(
+            _strand, std::bind(&CSession::HandleWrite, this,
+                               std::placeholders::_1, SharedSelf())));
 }
 
 void CSession::Close() {
-    if (_b_close) {
+    // 关闭也统一丢进 _strand 里做,防止外部线程直接 _socket.close() 把正在跑的读写搞崩
+    auto self = SharedSelf();
+    boost::asio::post(_strand, [this, self]() { DoClose(); });
+}
+
+void CSession::DoClose() {
+    // 用 exchange 保证只关一次,就算读写回调同时报错进来也不会重复 Close 或重复 ClearSession
+    if (_b_close.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
-    _b_close = true;
     boost::system::error_code ec;
-    // 用带 error_code 的重载,避免 close 抛异常
+    // 用带 error_code 的重载,避免 shutdown/close 抛异常
+    _socket.shutdown(tcp::socket::shutdown_both, ec);
     _socket.close(ec);
+    // 顺手把没发出去的队列清掉,早点释放内存
+    std::queue<shared_ptr<SendNode>> empty_que;
+    _send_que.swap(empty_que);
+    if (_server != nullptr) {
+        _server->ClearSession(_uuid);
+    }
 }
 
 // 获取this指针,为什么要用这个方法,是为了避免多次释放
@@ -124,29 +155,29 @@ std::shared_ptr<CSession> CSession::SharedSelf() {
 // 第一个参数是asio库所规定的,后一个是为了做一个伪闭包,增加this引用,防止重复释放导致内存泄露
 void CSession::HandleWrite(const boost::system::error_code &error,
                            std::shared_ptr<CSession> shared_self) {
-    // pop 队列也要加锁,否则会和 Send 里的 push 竞争
-    std::lock_guard<std::mutex> lock(_send_lock);
+    (void)shared_self;
     try {
         if (!error) {
+            if (_b_close.load(std::memory_order_relaxed)) {
+                return;
+            }
             if (!_send_que.empty()) {
                 _send_que.pop();
             }
             if (!_send_que.empty()) {
-                auto &msgnode = _send_que.front();
-                boost::asio::async_write(
-                    _socket,
-                    boost::asio::buffer(msgnode->_data, msgnode->_total_len),
-                    std::bind(&CSession::HandleWrite, this,
-                              std::placeholders::_1, shared_self));
+                DoWrite();
             }
         } else {
-            std::cout << "出了点错误,错误信息 : " << error.message()
-                      << std::endl;
-            Close();
-            _server->ClearSession(_uuid);
+            // 连接已经被主动关闭时,挂起的写操作会返回 operation_aborted,不算额外错误
+            if (!_b_close.load(std::memory_order_relaxed)) {
+                std::cout << "出了点错误,错误信息 : " << error.message()
+                          << std::endl;
+            }
+            DoClose();
         }
     } catch (std::exception &e) {
         std::cout << "出了点错误,错误信息 : " << e.what() << std::endl;
+        DoClose();
     }
 }
 
@@ -156,10 +187,13 @@ void CSession::HandleWrite(const boost::system::error_code &error,
 void CSession::HandleRead(const boost::system::error_code &error,
                           size_t bytes_transferred,
                           std::shared_ptr<CSession> shared_self) {
+    (void)shared_self;
     if (error) {
-        std::cout << "出了一点错误,错误信息 : " << error.message() << std::endl;
-        Close();
-        _server->ClearSession(_uuid);
+        if (!_b_close.load(std::memory_order_relaxed)) {
+            std::cout << "出了一点错误,错误信息 : " << error.message()
+                      << std::endl;
+        }
+        DoClose();
         return;
     }
 
@@ -205,8 +239,7 @@ void CSession::HandleRead(const boost::system::error_code &error,
                 if (msg_len < 0 || msg_len > MAX_LENGTH) {
                     std::cout << "数据长度不合法 ,当前长度为 : " << msg_len
                               << std::endl;
-                    Close();
-                    _server->ClearSession(_uuid);
+                    DoClose();
                     return;
                 }
 
@@ -244,12 +277,9 @@ void CSession::HandleRead(const boost::system::error_code &error,
         }
 
         // 这一批数据处理完了(或者还没收全),继续挂下一次读
-        memset(_data, 0, MAX_LENGTH);
-        _socket.async_read_some(boost::asio::buffer(_data, MAX_LENGTH),
-                                std::bind(&CSession::HandleRead, this,
-                                          std::placeholders::_1,
-                                          std::placeholders::_2, shared_self));
+        DoRead();
     } catch (std::exception &e) {
         cout << "出了一点错误,错误信息 : " << e.what() << std::endl;
+        DoClose();
     }
 }
