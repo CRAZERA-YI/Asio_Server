@@ -22,7 +22,8 @@ using namespace std;
 
 // LogicNode 的构造函数原来只有声明没有定义,链接的时候会报 undefined reference,
 // 这里补上实现(初始化顺序必须和头文件里成员的声明顺序一致:_recvnode 在前)
-LogicNode::LogicNode(shared_ptr<CSession> session, shared_ptr<RecvNode> recvnode)
+LogicNode::LogicNode(shared_ptr<CSession> session,
+                     shared_ptr<RecvNode> recvnode)
     : _recvnode(std::move(recvnode)), _session(std::move(session)) {
 }
 
@@ -55,7 +56,8 @@ bool CSession::IsClosed() const {
 }
 
 void CSession::Start() {
-    // 投递到 _strand 里启动首次读,这样就算以后换成多 io_context 线程池、从别的线程调 Start 也是安全的
+    // 投递到 _strand 里启动首次读,这样就算以后换成多 io_context
+    // 线程池、从别的线程调 Start 也是安全的
     auto self = SharedSelf();
     boost::asio::post(_strand, [this, self]() { DoRead(); });
 }
@@ -66,32 +68,39 @@ void CSession::DoRead() {
     }
     // 当会话连接后,作为服务器端,是要提供服务的,所以肯定首先需要接收对端发送来的信息
     memset(_data, 0, MAX_LENGTH);
-    // 回调绑到 _strand 上,保证 HandleRead 和 Send/Close 永远不会并发碰同一个 _socket
+    // 回调绑到 _strand 上,保证 HandleRead 和 Send/Close 永远不会并发碰同一个
+    // _socket
     _socket.async_read_some(
         boost::asio::buffer(_data, MAX_LENGTH),
         boost::asio::bind_executor(
-            _strand, std::bind(&CSession::HandleRead, this,
-                               std::placeholders::_1, std::placeholders::_2,
-                               SharedSelf())));
+            _strand,
+            std::bind(&CSession::HandleRead, this, std::placeholders::_1,
+                      std::placeholders::_2, SharedSelf())));
 }
 
-void CSession::Send(const std::string &msg, short msgid) {
-    Send(msg.c_str(), static_cast<short>(msg.size()), msgid);
+void CSession::Send(const std::string &msg, uint16_t msgid) {
+    Send(msg.data(), msg.size(), msgid);
 }
 
-// 统一发送入口:先在调用线程把包封好,再 post 到 _strand 里排队发,
-// 避免逻辑线程直接对 _socket 调 async_write 跟 IO 线程的读写/关闭撞车
-void CSession::Send(const char *msg, short max_length, short msgid) {
+// 统一发送入口:先拦住空指针、0 字节和超长包,再在调用线程封包后 post 到 _strand 里排队发
+void CSession::Send(const char *msg, std::size_t max_length, uint16_t msgid) {
     if (_b_close.load(std::memory_order_acquire)) {
         return;
     }
-    auto msg_node = make_shared<SendNode>(msg, max_length, msgid);
+    if (msg == nullptr || max_length == 0 || max_length > MAX_LENGTH) {
+        std::cout << "发送数据长度不合法,当前长度为 : " << max_length
+                  << std::endl;
+        return;
+    }
+    auto msg_node =
+        make_shared<SendNode>(msg, static_cast<uint16_t>(max_length), msgid);
     auto self = SharedSelf();
     boost::asio::post(_strand, [this, self, msg_node]() { DoSend(msg_node); });
 }
 
 void CSession::DoSend(std::shared_ptr<SendNode> msg_node) {
-    // 进到 _strand 再看一眼,万一在 post 排队期间连接刚被关了,直接丢掉别再往关掉的 socket 上写
+    // 进到 _strand 再看一眼,万一在 post
+    // 排队期间连接刚被关了,直接丢掉别再往关掉的 socket 上写
     if (_b_close.load(std::memory_order_relaxed)) {
         return;
     }
@@ -101,7 +110,8 @@ void CSession::DoSend(std::shared_ptr<SendNode> msg_node) {
                   << std::endl;
         return;
     }
-    // 入队,等待发送(整个 DoSend/DoWrite/HandleWrite 都在 _strand 里,所以不需要额外的 _send_lock)
+    // 入队,等待发送(整个 DoSend/DoWrite/HandleWrite 都在 _strand
+    // 里,所以不需要额外的 _send_lock)
     _send_que.push(std::move(msg_node));
     // 如果队列里还有别的消息正在发,那它发完自然会接着发,直接返回
     if (_send_que.size() > 1) {
@@ -124,13 +134,15 @@ void CSession::DoWrite() {
 }
 
 void CSession::Close() {
-    // 关闭也统一丢进 _strand 里做,防止外部线程直接 _socket.close() 把正在跑的读写搞崩
+    // 关闭也统一丢进 _strand 里做,防止外部线程直接 _socket.close()
+    // 把正在跑的读写搞崩
     auto self = SharedSelf();
     boost::asio::post(_strand, [this, self]() { DoClose(); });
 }
 
 void CSession::DoClose() {
-    // 用 exchange 保证只关一次,就算读写回调同时报错进来也不会重复 Close 或重复 ClearSession
+    // 用 exchange 保证只关一次,就算读写回调同时报错进来也不会重复 Close 或重复
+    // ClearSession
     if (_b_close.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
@@ -168,7 +180,8 @@ void CSession::HandleWrite(const boost::system::error_code &error,
                 DoWrite();
             }
         } else {
-            // 连接已经被主动关闭时,挂起的写操作会返回 operation_aborted,不算额外错误
+            // 连接已经被主动关闭时,挂起的写操作会返回
+            // operation_aborted,不算额外错误
             if (!_b_close.load(std::memory_order_relaxed)) {
                 std::cout << "出了点错误,错误信息 : " << error.message()
                           << std::endl;
@@ -203,11 +216,12 @@ void CSession::HandleRead(const boost::system::error_code &error,
             if (!_b_head_parse) {
                 // ---------- 第一步:收包头(2字节ID + 2字节长度) ----------
                 size_t head_need =
-                    HEAD_TOTAL_LEN - static_cast<size_t>(_recv_head_node->_cur_len);
+                    HEAD_TOTAL_LEN -
+                    static_cast<size_t>(_recv_head_node->_cur_len);
                 size_t head_take = std::min(head_need, bytes_transferred);
                 memcpy(_recv_head_node->_data + _recv_head_node->_cur_len,
                        _data + copy_len, head_take);
-                _recv_head_node->_cur_len += static_cast<short>(head_take);
+                _recv_head_node->_cur_len += static_cast<uint32_t>(head_take);
                 copy_len += head_take;
                 bytes_transferred -= head_take;
 
@@ -217,14 +231,14 @@ void CSession::HandleRead(const boost::system::error_code &error,
                 }
 
                 // ---------- 第二步:解析包头 ----------
-                unsigned short msg_id = 0;
+                // 协议里 2 字节 ID 和 2 字节长度都用无符号 uint16_t,避免大于 32767 时变成负数
+                uint16_t msg_id = 0;
                 memcpy(&msg_id, _recv_head_node->_data, HEAD_ID_LEN);
                 // 网络字节序转为本地字节序
-                msg_id =
-                    boost::asio::detail::socket_ops::network_to_host_short(
-                        msg_id);
+                msg_id = boost::asio::detail::socket_ops::network_to_host_short(
+                    msg_id);
 
-                short msg_len = 0;
+                uint16_t msg_len = 0;
                 memcpy(&msg_len, _recv_head_node->_data + HEAD_ID_LEN,
                        HEAD_DATA_LEN);
                 msg_len =
@@ -234,29 +248,28 @@ void CSession::HandleRead(const boost::system::error_code &error,
                 std::cout << "接收到的ID为 : " << msg_id
                           << " , 数据长度为 : " << msg_len << std::endl;
 
-                // 原来的判断是 msg_id > MAX_LENGTH,拿消息ID和最大长度比没有意义,
-                // 真正需要校验的是包体长度
-                if (msg_len < 0 || msg_len > MAX_LENGTH) {
+                // 0 字节空包和超过 MAX_LENGTH 的超长包都直接拦掉关连接,
+                // 防止空包卡死状态机或者恶意超长包打爆内存
+                if (msg_len == 0 || msg_len > MAX_LENGTH) {
                     std::cout << "数据长度不合法 ,当前长度为 : " << msg_len
                               << std::endl;
                     DoClose();
                     return;
                 }
 
-                _recv_msg_node =
-                    make_shared<RecvNode>(msg_len, static_cast<short>(msg_id));
+                _recv_msg_node = make_shared<RecvNode>(msg_len, msg_id);
                 _recv_head_node->Clear();
                 _b_head_parse = true;
                 continue;
             }
 
             // ---------- 第三步:收包体 ----------
-            size_t body_need =
-                _recv_msg_node->_total_len - _recv_msg_node->_cur_len;
+            size_t body_need = static_cast<size_t>(_recv_msg_node->_total_len -
+                                                   _recv_msg_node->_cur_len);
             size_t body_take = std::min(body_need, bytes_transferred);
             memcpy(_recv_msg_node->_data + _recv_msg_node->_cur_len,
                    _data + copy_len, body_take);
-            _recv_msg_node->_cur_len += static_cast<short>(body_take);
+            _recv_msg_node->_cur_len += static_cast<uint32_t>(body_take);
             copy_len += body_take;
             bytes_transferred -= body_take;
 

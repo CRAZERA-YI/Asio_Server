@@ -37,7 +37,7 @@ void LogicSystem::PostMsgToQue(shared_ptr<LogicNode> msg) {
 }
 
 void LogicSystem::DispatchMsg(const std::shared_ptr<LogicNode> &msg_node) {
-    const short msg_id = msg_node->_recvnode->_msg_id;
+    const uint16_t msg_id = msg_node->_recvnode->_msg_id;
     std::cout << "收到的消息ID为 : " << msg_id << std::endl;
     // _fun_callbacks 在构造函数(启动 _worker_thread 之前)就注册完了,后面只读不改,
     // 所以在锁外直接 find 也没啥线程安全问题
@@ -94,7 +94,7 @@ void LogicSystem::RegisterCallBacks() {
 }
 
 void LogicSystem::HelloWordCallBack(shared_ptr<CSession> session,
-                                    const short &,
+                                    uint16_t,
                                     const string &msg_data) {
     Json::Reader reader;
     Json::Value root;
@@ -106,5 +106,5 @@ void LogicSystem::HelloWordCallBack(shared_ptr<CSession> session,
               << " 消息数据为 : " << root["data"].asString() << endl;
     root["data"] = "服务器已收到数据 :  " + root["data"].asString();
     std::string return_str = root.toStyledString();
-    session->Send(return_str, static_cast<short>(root["id"].asInt()));
+    session->Send(return_str, static_cast<uint16_t>(root["id"].asInt()));
 }

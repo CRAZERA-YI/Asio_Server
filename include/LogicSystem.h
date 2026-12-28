@@ -17,13 +17,14 @@
 #else
 #include <jsoncpp/json/json.h>
 #endif
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <queue>
 #include <thread>
 // 定义一个回调函数类型
-using FunCallBack = function<void(shared_ptr<CSession>, const short &msg_id,
+using FunCallBack = function<void(shared_ptr<CSession>, uint16_t msg_id,
                                   const string &msg_data)>;
 
 class LogicSystem : public Singleton<LogicSystem> {
@@ -40,14 +41,14 @@ class LogicSystem : public Singleton<LogicSystem> {
     void DealMsg();
     void DispatchMsg(const std::shared_ptr<LogicNode> &msg_node);
     void RegisterCallBacks();
-    void HelloWordCallBack(shared_ptr<CSession>, const short &msg_id,
+    void HelloWordCallBack(shared_ptr<CSession>, uint16_t msg_id,
                            const string &msg_data);
     std::thread _worker_thread;
     std::queue<shared_ptr<LogicNode>> _msg_que;
     std::mutex _mutex;
     std::condition_variable _consume;
     bool _b_stop;
-    std::map<short, FunCallBack> _fun_callbacks;
+    std::map<uint16_t, FunCallBack> _fun_callbacks;
 };
 
 #endif

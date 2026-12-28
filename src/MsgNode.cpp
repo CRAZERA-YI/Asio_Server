@@ -5,20 +5,21 @@
 #include <cstring>
 
 // 接收不用附加额外的信息,所以不用添加
-RecvNode::RecvNode(short max_len, short msg_id)
+RecvNode::RecvNode(uint16_t max_len, uint16_t msg_id)
     : MsgNode(max_len), _msg_id(msg_id) {
 }
 
-//+HEAD_TOTAL_LEN为了扩充四个字的长度来放置消息信息
-SendNode::SendNode(const char *msg, short max_len, short msg_id)
-    : MsgNode(max_len + HEAD_TOTAL_LEN), _msg_id(msg_id) {
+// 先转成 uint32_t 再加 HEAD_TOTAL_LEN,避免 16 位无符号加法回绕
+SendNode::SendNode(const char *msg, uint16_t max_len, uint16_t msg_id)
+    : MsgNode(static_cast<uint32_t>(max_len) + HEAD_TOTAL_LEN),
+      _msg_id(msg_id) {
     // 转为网络字节序,防止大小端导致的数据错乱
-    short msg_id_host =
+    uint16_t msg_id_net =
         boost::asio::detail::socket_ops::host_to_network_short(msg_id);
-    memcpy(_data, &msg_id_host, HEAD_ID_LEN);
-    short max_len_host =
+    memcpy(_data, &msg_id_net, HEAD_ID_LEN);
+    uint16_t max_len_net =
         boost::asio::detail::socket_ops::host_to_network_short(max_len);
-    memcpy(_data + HEAD_ID_LEN, &max_len_host, HEAD_DATA_LEN);
+    memcpy(_data + HEAD_ID_LEN, &max_len_net, HEAD_DATA_LEN);
     // 附加要发送的数据
     memcpy(_data + HEAD_TOTAL_LEN, msg, max_len);
 }

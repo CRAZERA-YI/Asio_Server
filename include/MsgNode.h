@@ -8,6 +8,7 @@
 #include "const.h"
 #include <boost/asio.hpp>
 #include <boost/asio/ip/tcp.hpp>
+#include <cstdint>
 
 using namespace std;
 using boost::asio::ip::tcp;
@@ -16,7 +17,8 @@ class LogicSystem;
 // 作为消息类的父类
 class MsgNode {
   public:
-    MsgNode(short max_len) : _total_len(max_len), _cur_len(0) {
+    // 内部总长和偏移用 uint32_t,防止以后包体接近 65535 时加上 4 字节包头发生 16 位溢出
+    explicit MsgNode(uint32_t max_len) : _total_len(max_len), _cur_len(0) {
         _data = new char[_total_len + 1]();
         _data[_total_len] = '\0';
     }
@@ -35,8 +37,8 @@ class MsgNode {
         memset(_data, 0, _total_len);
         _cur_len = 0;
     }
-    short _total_len;
-    short _cur_len;
+    uint32_t _total_len;
+    uint32_t _cur_len;
     char *_data;
 };
 
@@ -44,20 +46,20 @@ class RecvNode : public MsgNode {
     friend class LogicSystem;
 
   public:
-    RecvNode(short max_len, short msg_id);
+    RecvNode(uint16_t max_len, uint16_t msg_id);
 
   private:
-    short _msg_id;
+    uint16_t _msg_id;
 };
 
 class SendNode : public MsgNode {
     friend class LogicSystem;
 
   public:
-    SendNode(const char *msg, short max_len, short msg_id);
+    SendNode(const char *msg, uint16_t max_len, uint16_t msg_id);
 
   private:
-    short _msg_id;
+    uint16_t _msg_id;
 };
 
 #endif
