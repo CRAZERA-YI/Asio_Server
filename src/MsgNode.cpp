@@ -1,7 +1,6 @@
 #include "../include/MsgNode.h"
-// 只需要用到 socket_ops 里的字节序转换函数,包含声明所在的头文件即可。
-// 原来直接 include 的 socket_ops.ipp 是 Boost 内部的实现文件,不能这样用
-#include <boost/asio/detail/socket_ops.hpp>
+// 换成 Boost 官方公开的 endian 库做字节序转换,不再去引 asio 的内部私有头文件
+#include <boost/endian/conversion.hpp>
 #include <cstring>
 
 // 接收不用附加额外的信息,所以不用添加
@@ -13,13 +12,10 @@ RecvNode::RecvNode(uint16_t max_len, uint16_t msg_id)
 SendNode::SendNode(const char *msg, uint16_t max_len, uint16_t msg_id)
     : MsgNode(static_cast<uint32_t>(max_len) + HEAD_TOTAL_LEN),
       _msg_id(msg_id) {
-    // 转为网络字节序,防止大小端导致的数据错乱
-    uint16_t msg_id_net =
-        boost::asio::detail::socket_ops::host_to_network_short(msg_id);
-    memcpy(_data, &msg_id_net, HEAD_ID_LEN);
-    uint16_t max_len_net =
-        boost::asio::detail::socket_ops::host_to_network_short(max_len);
-    memcpy(_data + HEAD_ID_LEN, &max_len_net, HEAD_DATA_LEN);
+    // 直接按网络字节序(大端)把 2 字节 ID 和 2 字节长度写进缓冲区,跨平台也不会有大小端问题
+    auto *raw = reinterpret_cast<unsigned char *>(_data);
+    boost::endian::store_big_u16(raw, msg_id);
+    boost::endian::store_big_u16(raw + HEAD_ID_LEN, max_len);
     // 附加要发送的数据
     memcpy(_data + HEAD_TOTAL_LEN, msg, max_len);
 }

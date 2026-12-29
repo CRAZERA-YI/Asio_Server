@@ -4,8 +4,8 @@
 #include "../include/const.h"
 #include <algorithm>
 #include <boost/asio/buffer.hpp>
-#include <boost/asio/detail/socket_ops.hpp>
 #include <boost/asio/write.hpp>
+#include <boost/endian/conversion.hpp>
 #include <boost/system/error_code.hpp>
 #include <boost/uuid/random_generator.hpp>
 #include <boost/uuid/uuid.hpp>
@@ -231,19 +231,13 @@ void CSession::HandleRead(const boost::system::error_code &error,
                 }
 
                 // ---------- 第二步:解析包头 ----------
-                // 协议里 2 字节 ID 和 2 字节长度都用无符号 uint16_t,避免大于 32767 时变成负数
-                uint16_t msg_id = 0;
-                memcpy(&msg_id, _recv_head_node->_data, HEAD_ID_LEN);
-                // 网络字节序转为本地字节序
-                msg_id = boost::asio::detail::socket_ops::network_to_host_short(
-                    msg_id);
-
-                uint16_t msg_len = 0;
-                memcpy(&msg_len, _recv_head_node->_data + HEAD_ID_LEN,
-                       HEAD_DATA_LEN);
-                msg_len =
-                    boost::asio::detail::socket_ops::network_to_host_short(
-                        msg_len);
+                // 用 Boost 官方公开的 endian 库直接按大端读出 2 字节 ID 和 2 字节长度,
+                // 既不用自己 memcpy 折腾,也不再依赖 asio 的内部私有头
+                const auto *head_raw = reinterpret_cast<const unsigned char *>(
+                    _recv_head_node->_data);
+                const uint16_t msg_id = boost::endian::load_big_u16(head_raw);
+                const uint16_t msg_len =
+                    boost::endian::load_big_u16(head_raw + HEAD_ID_LEN);
 
                 std::cout << "接收到的ID为 : " << msg_id
                           << " , 数据长度为 : " << msg_len << std::endl;
