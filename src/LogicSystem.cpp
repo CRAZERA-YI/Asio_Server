@@ -1,11 +1,39 @@
 #include "../include/LogicSystem.h"
+#include <exception>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <ostream>
 #include <string>
 
 using namespace std;
+
+namespace {
+// 用新版 Json::CharReaderBuilder 解析 JSON,顺手校验根节点必须是 JSON 对象({})
+bool ParseJsonObject(const std::string &raw, Json::Value &root,
+                     std::string &err) {
+    Json::CharReaderBuilder builder;
+    builder["collectComments"] = false;
+    std::unique_ptr<Json::CharReader> reader(builder.newCharReader());
+    if (!reader->parse(raw.data(), raw.data() + raw.size(), &root, &err)) {
+        return false;
+    }
+    if (!root.isObject()) {
+        err = "JSON 根节点不是对象";
+        return false;
+    }
+    return true;
+}
+
+// 序列化成紧凑 UTF-8 JSON(不带多余换行缩进,也不把中文转义成 \uXXXX,更省带宽)
+std::string SerializeJson(const Json::Value &root) {
+    Json::StreamWriterBuilder writer;
+    writer["indentation"] = "";
+    writer["emitUTF8"] = true;
+    return Json::writeString(writer, root);
+}
+} // namespace
 
 LogicSystem::LogicSystem() : _b_stop(false) {
     // 注册逻辑处理回调函数,也就是把对应的msg_id和对应的回调函数放一起
@@ -37,6 +65,9 @@ void LogicSystem::PostMsgToQue(shared_ptr<LogicNode> msg) {
 }
 
 void LogicSystem::DispatchMsg(const std::shared_ptr<LogicNode> &msg_node) {
+    if (!msg_node || !msg_node->_recvnode || !msg_node->_session) {
+        return;
+    }
     const uint16_t msg_id = msg_node->_recvnode->_msg_id;
     std::cout << "收到的消息ID为 : " << msg_id << std::endl;
     // _fun_callbacks 在构造函数(启动 _worker_thread 之前)就注册完了,后面只读不改,
@@ -46,10 +77,20 @@ void LogicSystem::DispatchMsg(const std::shared_ptr<LogicNode> &msg_node) {
     if (call_back_iter == _fun_callbacks.end()) {
         return;
     }
-    // 合法的话就传参调用对应的回调函数
-    call_back_iter->second(
-        msg_node->_session, msg_id,
-        std::string(msg_node->_recvnode->_data, msg_node->_recvnode->_cur_len));
+    // 给业务回调套一层异常隔离:就算某条消息触发了异常,也只丢这一条,
+    // 不会让未捕获异常逃出工作线程触发 std::terminate 把整个服务器干挂
+    try {
+        call_back_iter->second(
+            msg_node->_session, msg_id,
+            std::string(msg_node->_recvnode->_data,
+                        msg_node->_recvnode->_cur_len));
+    } catch (const std::exception &e) {
+        std::cout << "处理消息(ID=" << msg_id << ")时抛异常 : " << e.what()
+                  << std::endl;
+    } catch (...) {
+        std::cout << "处理消息(ID=" << msg_id << ")时抛未知异常,已拦截"
+                  << std::endl;
+    }
 }
 
 void LogicSystem::DealMsg() {
@@ -96,15 +137,31 @@ void LogicSystem::RegisterCallBacks() {
 void LogicSystem::HelloWordCallBack(shared_ptr<CSession> session,
                                     uint16_t,
                                     const string &msg_data) {
-    Json::Reader reader;
     Json::Value root;
-    if (!reader.parse(msg_data, root)) {
-        std::cout << "消息不是合法的 JSON,直接丢弃" << std::endl;
+    std::string parse_err;
+    if (!ParseJsonObject(msg_data, root, parse_err)) {
+        std::cout << "消息不是合法的 JSON 对象,直接丢弃 : " << parse_err
+                  << std::endl;
         return;
     }
-    std::cout << "收到的消息ID为 : " << root["id"].asInt()
-              << " 消息数据为 : " << root["data"].asString() << endl;
-    root["data"] = "服务器已收到数据 :  " + root["data"].asString();
-    std::string return_str = root.toStyledString();
-    session->Send(return_str, static_cast<uint16_t>(root["id"].asInt()));
+
+    // 校验字段存在性和类型,防止客户端发 {"id":"abc"} / {"id":-1} / {"data":123}
+    // 导致 JsonCpp 的 asUInt()/asString() 抛异常或数值越界
+    if (!root.isMember("id") || !root["id"].isUInt() ||
+        root["id"].asUInt() > std::numeric_limits<uint16_t>::max()) {
+        std::cout << "消息字段 id 缺失或类型/范围不合法,直接丢弃" << std::endl;
+        return;
+    }
+    if (!root.isMember("data") || !root["data"].isString()) {
+        std::cout << "消息字段 data 缺失或不是字符串,直接丢弃" << std::endl;
+        return;
+    }
+
+    const uint16_t reply_id = static_cast<uint16_t>(root["id"].asUInt());
+    const std::string payload_data = root["data"].asString();
+    std::cout << "收到的消息ID为 : " << reply_id
+              << " 消息数据为 : " << payload_data << endl;
+    root["data"] = "服务器已收到数据 :  " + payload_data;
+    const std::string return_str = SerializeJson(root);
+    session->Send(return_str, reply_id);
 }
